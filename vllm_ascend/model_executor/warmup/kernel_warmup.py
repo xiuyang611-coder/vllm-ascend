@@ -198,6 +198,23 @@ def _prune_unlaunchable_registrations(registry) -> int:
     return len(pruned)
 
 
+def _init_warmup_handles(registry) -> None:
+    """Build the host launchers of the Ascend Triton kernels warmup compiled.
+
+    ``JitWarmupRegistry.warmup()`` finalizes its async compile pool before it
+    returns, so every warmed ``CompiledKernel`` is cached by then. Their host
+    launchers are only built lazily inside ``CompiledKernel._init_handles``;
+    run it now so the first request does not pay for them.
+    """
+    if not HAS_TRITON:
+        return
+    from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
+
+    for kernel in list(registry._registrations):
+        if isinstance(kernel, AscendTritonJitKernel):
+            kernel.init_warmup_handles()
+
+
 def kernel_warmup(worker: NPUWorker) -> None:
     """Expand JIT warmup registrations and compile every kernel/key pair
     before ACL graph capture."""
@@ -242,6 +259,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
     try:
         registry.warmup()
+        _init_warmup_handles(registry)
     except Exception:
         logger.exception(
             "JIT kernel warmup failed after %.2fs.",

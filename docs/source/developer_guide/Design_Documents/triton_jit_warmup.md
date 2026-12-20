@@ -9,7 +9,7 @@ This guide describes how to register and precompile Triton kernels during vLLM-A
 | vLLM `JitWarmupRegistry` | Collect registrations, expand compile keys and deduplicate them per wrapper. |
 | vLLM Triton helper | Reuse the launch specification for warmup compilation and runtime execution. |
 | Ascend runner | Activate the registry during component initialization. |
-| `AscendTritonJitKernel` | Adapt the parallel-compilation gate for CANN. |
+| `AscendTritonJitKernel` | Adapt the parallel-compilation gate for CANN and initialize the warmed kernels' host launchers (`init_warmup_handles()`). |
 | Ascend `kernel_warmup()` | Complete late registration, retain Ascend wrappers and invoke registry warmup. |
 
 Register an `AscendTritonJitKernel` instance inside the runner's active window. Registration outside a window is a no-op; the current orchestrator removes instances that do not derive from the Ascend base.
@@ -19,7 +19,7 @@ Register an `AscendTritonJitKernel` instance inside the runner's active window. 
 1. **Initialize and register.** The runner activates its `jit_warmup_registry` while constructing selected components. Their `register_warmup(...)` calls record the wrapper and configuration; registration itself does not compile kernels.
 2. **Run configured dummy inputs.** The [worker](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/worker/worker.py) runs the configured model dummy inputs. These executions can already trigger Triton compilation.
 3. **Complete registration.** The worker calls [kernel_warmup.py](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/model_executor/warmup/kernel_warmup.py). It adds registrations that need final runtime metadata and removes wrappers that cannot compile through the Ascend base.
-4. **Compile required variants.** `registry.warmup()` expands registered configurations through `get_warmup_keys`, deduplicates keys per wrapper and compiles each required variant. For a non-autotuned wrapper, the path is `compile → warmup_inputs → __call__ → launch → kernel.warmup`; it compiles without executing the kernel.
+4. **Compile required variants.** `registry.warmup()` expands registered configurations through `get_warmup_keys`, deduplicates keys per wrapper and compiles each required variant. For a non-autotuned wrapper, the path is `compile → warmup_inputs → __call__ → launch → kernel.warmup`; it compiles without executing the kernel. On Ascend, after `registry.warmup()` returns (the warmup pool has finalized its compiled kernels), `kernel_warmup` calls `AscendTritonJitKernel.init_warmup_handles()` on every registered wrapper, which runs `CompiledKernel._init_handles()` for the kernels cached on the current device, so each host launcher and kernel binary is also prepared during warmup instead of on the first request. This moves the launcher build time into startup, and a launcher build or binary load failure surfaces at startup.
 5. **Capture and serve.** The worker captures graphs when enabled. Runtime wrapper calls use real tensors and the actual grid; Triton reuses matching cached artifacts. A variant not covered by warmup can still compile on first use.
 
 `CompileKey` deduplicates warmup work; it does not replace Triton's runtime specialization and cache keys.
@@ -150,3 +150,4 @@ Parallel compilation requires `AsyncCompileMode` and a non-autotuned wrapper. Au
 | Compilation during serving | Uncovered specialization classes or missing registration |
 | Incorrect runtime output | Grid, argument binding, masks and output writes |
 | Parallel compilation failure | Retry with one thread and check compiler compatibility |
+| Warmup fails where startup used to pass | Ascend warmup now builds each warmed kernel's host launcher; a launcher build or binary load failure stops startup |
